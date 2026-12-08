@@ -1,0 +1,39 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "voiceclean"
+version = "1.0.0a1"
+description = "VoiceClean Alpha 1.0: causal OM-LSA noise reduction, voice-chain tools, loudness and falsetto-robust voice analysis in NumPy/SciPy"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { file = "LICENSE" }
+authors = [{ name = "David García (DavertBlaze)" }]
+keywords = ["dsp", "speech-enhancement", "noise-reduction", "formants", "loudness", "audio"]
+dependencies = ["numpy>=1.24", "scipy>=1.10", "soundfile>=0.12"]
+
+[project.optional-dependencies]
+gui = ["matplotlib>=3.7", "sounddevice>=0.4", "av>=12"]
+codecs = ["av>=12"]            # M4A / AAC / MP4 / WMA / Opus decoding (bundles FFmpeg)
+eval = ["pystoi>=0.4", "pesq>=0.0.4", "noisereduce>=3.0"]
+dev = ["pytest>=7", "pytest-cov", "ruff>=0.5"]
+
+[project.scripts]
+voiceclean = "voiceclean.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+filterwarnings = ["error::RuntimeWarning"]
+
+[tool.ruff]
+line-length = 110
+target-version = "py310"
+
+[tool.ruff.lint]
+# Hard errors only (syntax, undefined names, invalid comparisons). The GUI module is
+# legacy-style code that is moved, not rewritten, so stylistic rules are not enforced yet.
+select = ["E9", "F63", "F7", "F82"]

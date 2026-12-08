@@ -1,0 +1,20 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+.idea/
+.vscode/
+*.egg-info/
+.coverage
+build/
+dist/
+# user audio / exports
+*.wav
+*.flac
+*.mp3
+*.ogg
+voiceclean_report*.json
+voiceclean_analysis*.png
+.DS_Store
+*.spec
