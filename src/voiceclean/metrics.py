@@ -99,14 +99,21 @@ def pesq_wb(ref: np.ndarray, est: np.ndarray, sr: int = 16000) -> Optional[float
 LEVEL_FLOOR_DB = -100.0        # frame levels are clamped here (digital silence is not "-180 dB")
 
 
+FRAME_DB_BLOCK = 2_000         # frames per block (~1 min of audio): keeps the temporary float64 array small
+
+
 def _frame_db(x: np.ndarray, sr: int, win_s: float = 0.032) -> np.ndarray:
     n = max(int(win_s * sr), 16)
     m = len(x) // n
     if m < 2:
         return np.array([max(20 * np.log10(np.sqrt(np.mean(np.asarray(x, np.float64) ** 2)) + 1e-12),
                              LEVEL_FLOOR_DB)])
-    fr = np.asarray(x[: m * n], dtype=np.float64).reshape(m, n)
-    return np.maximum(20 * np.log10(np.sqrt(np.mean(fr ** 2, axis=1)) + 1e-12), LEVEL_FLOOR_DB)
+    out = np.empty(m)
+    for a in range(0, m, FRAME_DB_BLOCK):
+        b = min(m, a + FRAME_DB_BLOCK)
+        fr = np.asarray(x[a * n: b * n], dtype=np.float64).reshape(b - a, n)
+        out[a:b] = np.maximum(20 * np.log10(np.sqrt(np.mean(fr ** 2, axis=1)) + 1e-12), LEVEL_FLOOR_DB)
+    return out
 
 
 def noise_speech_split(x: np.ndarray, y: np.ndarray, sr: int) -> dict:
@@ -157,7 +164,7 @@ def speech_leakage_pct(x: np.ndarray, removed: np.ndarray, sr: int, max_s: float
     k = int(max_s * sr)
 
     def prep(a):
-        a = np.asarray(a, dtype=np.float64)[:k]
+        a = np.asarray(a)[:k].astype(np.float64)          # slice first: never convert a whole long file
         return sg.resample_poly(a, TS_ANALYSIS, sr) if sr != TS_ANALYSIS else a
 
     xi, ri = prep(x), prep(removed)

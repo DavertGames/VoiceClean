@@ -713,7 +713,7 @@ def run_gui() -> None:
             self._draw_wave(self.noisy, self.clean)
             f, t, S1 = spectrogram_db(self.noisy, self.sr)
             _, _, S2 = spectrogram_db(self.clean, self.sr)
-            mask = info["mask"] if info["mask"].shape == S1.shape else None
+            mask = info["mask"] if info.get("mask") is not None and info["mask"].shape == S1.shape else None
             self._draw_spec(self.ax1, f, t, S1, "ORIGINAL SPECTROGRAM  (noise highlighted in red)", mask)
             self._draw_spec(self.ax2, f, t, S2, "CLEAN SPECTROGRAM")
             self._show_voice(info.get("voice"), t)

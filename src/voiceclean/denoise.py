@@ -38,6 +38,8 @@ METHODS = ("wiener", "lsa", "omlsa")
 LEVEL_MODES = ("none", "peak")
 HPF_HZ = 70.0
 _OLA_NORM = 1.5                  # sum of squared periodic-Hann windows at 75 % overlap
+LONG_AUDIO_S = 120.0             # longer inputs are processed in bounded-memory chunks (see ``chunked``)
+CHUNK_S = 30.0                   # chunk length of that path
 
 ProgressCb = Callable[[float, str], None]
 
@@ -144,7 +146,7 @@ def apply_mask(x: np.ndarray, sr: int, gain: np.ndarray, n_fft: Optional[int] = 
 def denoise(x: np.ndarray, sr: int, strength: float = 1.0, method: str = "omlsa",
             progress: Optional[ProgressCb] = None, n_fft: Optional[int] = None,
             level_match: str = "none", warm_start: bool = True, zero_phase: bool = True,
-            engine_params: Optional[dict] = None):
+            engine_params: Optional[dict] = None, chunked: Optional[bool] = None):
     """Return ``(clean, info)``.
 
     x          : mono ``(n,)`` or multichannel ``(n, channels)`` signal. Multichannel input is
@@ -163,6 +165,14 @@ def denoise(x: np.ndarray, sr: int, strength: float = 1.0, method: str = "omlsa"
     frame), ``noise`` (removed signal, normalised for listening), ``noise_raw`` (removed signal
     at its true level) and ``metrics``.
 
+    chunked    : ``None`` (default) = automatic: inputs longer than ``LONG_AUDIO_S`` (120 s) are processed
+                 block by block with the streaming engine, so memory stays flat (~1 GB for an offline 30 min
+                 stereo file would otherwise be several GB). ``True`` / ``False`` force one path. In chunked
+                 mode ``info['gain']``, ``info['mask']`` and ``info['spp']`` are ``None`` and ``zero_phase``
+                 is ignored (each chunk is high-passed in zero phase with 1.5 s of context on each side); the
+                 algorithm and its results are otherwise the same
+                 (``info['metrics']['mode']`` tells which path ran).
+
     Raises ``ValueError`` for empty, non-finite or >2-D input or an unknown option.
     """
     cb = progress or (lambda p, msg="": None)
@@ -174,13 +184,17 @@ def denoise(x: np.ndarray, sr: int, strength: float = 1.0, method: str = "omlsa"
         raise ValueError(f"unknown level_match {level_match!r} (choose from {LEVEL_MODES})")
     strength = float(np.clip(strength, 0.5, 2.0))
 
-    x = np.asarray(x, dtype=np.float64)
+    x = np.asarray(x)
     if x.ndim not in (1, 2):
         raise ValueError(f"expected a mono (n,) or multichannel (n, ch) signal, got shape {x.shape}")
     if x.size == 0:
         raise ValueError("input signal is empty")
     if not np.all(np.isfinite(x)):
         raise ValueError("input signal contains NaN or inf")
+    use_chunks = (len(x) / sr > LONG_AUDIO_S) if chunked is None else bool(chunked)
+    if use_chunks:
+        return _denoise_chunked(x, sr, strength, method, cb, n_fft, level_match, engine_params, t_start)
+    x = x.astype(np.float64)
     chans = x.reshape(len(x), 1) if x.ndim == 1 else x
     n_orig, n_ch = chans.shape
 
@@ -256,7 +270,7 @@ def denoise(x: np.ndarray, sr: int, strength: float = 1.0, method: str = "omlsa"
     elapsed = time.perf_counter() - t_start
     metrics = {
         "method": method, "strength": strength, "n_fft": nfft, "hop": hop, "level_match": level_match,
-        "channels": n_ch, **sp, "speech_leakage_pct": leak,
+        "channels": n_ch, "mode": "offline", **sp, "speech_leakage_pct": leak,
         "processing_time_s": elapsed,
         "realtime_factor": (n_orig / sr) / max(elapsed, 1e-9),
     }
@@ -264,6 +278,78 @@ def denoise(x: np.ndarray, sr: int, strength: float = 1.0, method: str = "omlsa"
     info = {"freqs": np.fft.rfftfreq(nfft, 1.0 / sr), "noise_pw": engine.tracker.lam.copy(),
             "mask": gain < 0.5, "mean_pw": pw.mean(axis=1), "gain": gain, "spp": spp,
             "noise": nz, "noise_raw": removed_mono.astype(np.float32), "metrics": metrics}
+    cb(100, "Done")
+    return (out[:, 0] if x.ndim == 1 else out), info
+
+
+# ----------------------------------------------------------------------------
+# Long files: bounded-memory path built on the streaming engine
+# ----------------------------------------------------------------------------
+def _denoise_chunked(x, sr, strength, method, cb, n_fft, level_match, engine_params, t_start):
+    """Process ``x`` (mono or multichannel, any float/int dtype) in ``CHUNK_S`` blocks.
+
+    Memory is O(chunk): no time-frequency matrices of the whole file are ever built, and the input is
+    never copied to float64 as a whole.
+    """
+    chans = x.reshape(len(x), 1) if x.ndim == 1 else x
+    n, n_ch = chans.shape
+    sd = StreamingDenoiser(sr, n_ch, strength, method, n_fft, engine_params, hpf=False)
+    sos = signal.butter(4, HPF_HZ, btype="highpass", fs=sr, output="sos")
+    ctx = int(1.5 * sr)                                            # context >> the filter's impulse response
+
+    def high_passed(i0, i1):
+        """Zero-phase high-pass of ``x[i0:i1]``, computed with ``ctx`` samples of context on each side."""
+        a, b = max(0, i0 - ctx), min(n, i1 + ctx)
+        seg = np.asarray(chans[a:b], dtype=np.float64)
+        f = signal.sosfiltfilt(sos, seg, axis=0, padlen=min(3 * (2 * sos.shape[0] + 1), len(seg) - 1))
+        return f[i0 - a: i0 - a + (i1 - i0)]
+
+    peak_in = float(min(max(float(np.max(chans)), -float(np.min(chans))), 0.99))
+    cb(3, "Long file: processing in blocks...")
+    sd.prime(high_passed(0, min(n, int(1.5 * sr))))               # warm start of the noise estimate
+    blk = max(int(CHUNK_S * sr), sd.nfft * 4)
+    out = np.empty((n, n_ch), np.float32)
+    pos = 0
+    n_blocks = (n + blk - 1) // blk
+    for k, i in enumerate(range(0, n, blk)):
+        y = np.asarray(sd.process(high_passed(i, min(n, i + blk))), dtype=np.float32).reshape(-1, n_ch)
+        out[pos:pos + len(y)] = y
+        pos += len(y)
+        cb(3 + 82 * (k + 1) / n_blocks, f"Block {k + 1}/{n_blocks} ({100 * (k + 1) / n_blocks:.0f} %)")
+    y = np.asarray(sd.flush(), dtype=np.float32).reshape(-1, n_ch)
+    out[pos:pos + len(y)] = y
+    pos += len(y)
+    if pos != n:                                                   # cannot happen; fail loudly, not silently
+        raise RuntimeError(f"internal error: produced {pos} samples for {n}")
+
+    cb(88, "Computing metrics...")
+    mono_in = chans.mean(axis=1, dtype=np.float32) if n_ch > 1 else chans[:, 0].astype(np.float32, copy=False)
+    mono_out = out.mean(axis=1) if n_ch > 1 else out[:, 0]
+    removed_mono = np.subtract(mono_in, mono_out, dtype=np.float32)   # single allocation, before output scaling
+    peak_out = float(max(float(np.max(out)), -float(np.min(out))))
+    if level_match == "peak":
+        out *= np.float32(peak_in / (peak_out + 1e-9))
+        mono_out = out.mean(axis=1) if n_ch > 1 else out[:, 0]
+    elif peak_out > 0.99:
+        out *= np.float32(0.99 / peak_out)
+        mono_out = out.mean(axis=1) if n_ch > 1 else out[:, 0]
+    sp = noise_speech_split(mono_in, mono_out, sr)
+    try:
+        leak = speech_leakage_pct(mono_in, removed_mono, sr, max_s=30.0)
+    except Exception:
+        LOG.debug("speech leakage metric failed", exc_info=True)
+        leak = None
+    peak_r = float(max(float(np.max(removed_mono)), -float(np.min(removed_mono)), 1e-9))
+    noise_gain = 0.8 / peak_r
+    removed_mono *= np.float32(noise_gain)                        # in place: one copy, not two, on long files
+    nz = removed_mono
+    elapsed = time.perf_counter() - t_start
+    metrics = {"method": method, "strength": strength, "n_fft": sd.nfft, "hop": sd.hop, "level_match": level_match,
+               "channels": n_ch, "mode": "chunked", "chunk_s": CHUNK_S, **sp, "speech_leakage_pct": leak,
+               "processing_time_s": elapsed, "realtime_factor": (n / sr) / max(elapsed, 1e-9)}
+    info = {"freqs": np.fft.rfftfreq(sd.nfft, 1.0 / sr), "noise_pw": sd.engine.tracker.lam.copy(),
+            "mask": None, "mean_pw": sd.mean_power, "gain": None, "spp": None,
+            "noise": nz, "noise_raw": None, "noise_gain": noise_gain, "metrics": metrics}
     cb(100, "Done")
     return (out[:, 0] if x.ndim == 1 else out), info
 
@@ -277,6 +363,12 @@ class StreamingDenoiser:
     >>> sd = StreamingDenoiser(48000)
     >>> out = np.concatenate([sd.process(block) for block in blocks] + [sd.flush()])
 
+    The 70 Hz high-pass is causal here (``hpf=True``), so it shifts the *phase* of components below about
+    200 Hz. Levels and noise attenuation are unaffected, but waveform-matching metrics such as SI-SDR fall
+    (about 10 dB on the benchmark signal, where the voice fundamental sits at 130 Hz) relative to the offline
+    zero-phase path. Pass ``hpf=False`` if you high-pass the signal yourself. (A phase-neutral STFT-domain
+    high-pass for real-time use is on the roadmap.)
+
     ``process`` accepts blocks of any size (mono ``(n,)`` or ``(n, channels)``) and returns the
     samples that are final so far (possibly none). The output is delayed by
     :attr:`latency_samples` (one analysis window); ``flush`` returns the tail so that the total
@@ -284,7 +376,8 @@ class StreamingDenoiser:
     """
 
     def __init__(self, sr: int, channels: int = 1, strength: float = 1.0, method: str = "omlsa",
-                 n_fft: Optional[int] = None, engine_params: Optional[dict] = None):
+                 n_fft: Optional[int] = None, engine_params: Optional[dict] = None, hpf: bool = True):
+        self.hpf = bool(hpf)
         method = method.lower()
         if method not in METHODS:
             raise ValueError(f"unknown method {method!r} (choose from {METHODS})")
@@ -302,10 +395,32 @@ class StreamingDenoiser:
         self._n_in = 0
         self._n_out = 0
         self.first_valid = self.pad // self.hop
+        self._pw_sum = np.zeros(self.nfft // 2 + 1)                 # running mean power spectrum
+        self._pw_n = 0
 
     @property
     def latency_samples(self) -> int:
         return self.nfft
+
+    @property
+    def mean_power(self) -> np.ndarray:
+        """Mean power spectrum of all frames processed so far."""
+        return self._pw_sum / max(self._pw_n, 1)
+
+    def prime(self, block, n_frames: int = 8) -> bool:
+        """Warm start: initialise the noise estimate from the first ``n_frames`` frames of ``block``
+        (assumed to be noise only). Call once, before ``process``; returns ``False`` if ``block`` is too
+        short to do it (the engine then starts from its first frame as usual)."""
+        b = np.asarray(block, dtype=np.float64)
+        b = b.reshape(len(b), -1)
+        need = self.nfft + (n_frames - 1) * self.hop
+        if b.shape[1] != self.channels or len(b) < need:
+            return False
+        f = signal.sosfilt(self._sos, b[:need], axis=0) if self.hpf else b[:need]
+        idx = np.arange(self.nfft)[None, :] + self.hop * np.arange(n_frames)[:, None]
+        z = np.fft.rfft(f[idx] * self.win[None, :, None], axis=1)        # (frames, bins, channels)
+        self.engine.prime(np.mean(np.abs(z) ** 2, axis=2).T)              # (bins, frames)
+        return True
 
     def _run_frames(self) -> np.ndarray:
         out = []
@@ -316,6 +431,8 @@ class StreamingDenoiser:
                 gain = np.ones(z.shape[0])
             else:
                 pw = np.mean(np.abs(z) ** 2, axis=1)
+                self._pw_sum += pw
+                self._pw_n += 1
                 gain, _ = self.engine.step(pw, force_noise=(self._frame - self.first_valid) < 12)
             frames = np.fft.irfft(z * gain[:, None], self.nfft, axis=0) * self.win[:, None] / _OLA_NORM
             self._acc += frames
@@ -343,7 +460,10 @@ class StreamingDenoiser:
         if not np.all(np.isfinite(b)):
             raise ValueError("block contains NaN or inf")
         self._n_in += len(b)
-        filt, self._zi = signal.sosfilt(self._sos, b, axis=0, zi=self._zi)
+        if self.hpf:
+            filt, self._zi = signal.sosfilt(self._sos, b, axis=0, zi=self._zi)
+        else:
+            filt = b                                                  # caller already high-passed the signal
         self._buf = np.concatenate([self._buf, filt])
         y = self._run_frames()
         self._n_out += len(y)

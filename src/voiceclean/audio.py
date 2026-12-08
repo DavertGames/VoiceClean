@@ -26,12 +26,28 @@ def stft_params(sr: int, win_ms: float = WIN_MS) -> tuple[int, int]:
     return n_fft, n_fft // 4
 
 
-def spectrogram_db(x: np.ndarray, sr: int):
-    """Magnitude spectrogram in dB for plotting. Returns ``(freqs, times, dB)``."""
+MAX_SPEC_COLS = 1600           # plotting never needs more time columns than this
+
+
+def spectrogram_db(x: np.ndarray, sr: int, max_cols: int = MAX_SPEC_COLS):
+    """Magnitude spectrogram in dB for plotting. Returns ``(freqs, times, dB)``.
+
+    Short signals use the regular overlapped STFT. When that would exceed ``max_cols`` time columns
+    (a 30-minute file has ~150 000), ``max_cols`` evenly spaced windows are analysed instead, which
+    costs a fraction of the time and memory and is all a screen can show anyway.
+    """
     n_fft, hop = stft_params(sr)
-    f, t, Z = signal.stft(x, fs=sr, window="hann", nperseg=n_fft,
-                          noverlap=n_fft - hop, boundary="zeros")
-    return f, t, 20 * np.log10(np.abs(Z) + 1e-8)
+    x = np.asarray(x)
+    n_cols = (len(x) - n_fft) // hop + 3 if len(x) >= n_fft else 1
+    if n_cols <= max_cols or len(x) < n_fft:
+        f, t, Z = signal.stft(x, fs=sr, window="hann", nperseg=n_fft,
+                              noverlap=n_fft - hop, boundary="zeros")
+        return f, t, 20 * np.log10(np.abs(Z) + 1e-8)
+    starts = np.linspace(0, len(x) - n_fft, max_cols).astype(np.int64)
+    win = signal.get_window("hann", n_fft)
+    frames = x[starts[:, None] + np.arange(n_fft)[None, :]].astype(np.float32) * win.astype(np.float32)
+    mag = np.abs(np.fft.rfft(frames, axis=1)).T / win.sum()                 # same scale as scipy's stft
+    return np.fft.rfftfreq(n_fft, 1.0 / sr), (starts + n_fft / 2) / sr, 20 * np.log10(mag + 1e-8)
 
 
 def to_mono(x) -> np.ndarray:
@@ -45,8 +61,12 @@ def frame_levels_db(x: np.ndarray, sr: int, win_s: float = 0.032) -> np.ndarray:
     m = len(x) // n
     if m < 2:
         return np.array([20 * np.log10(np.sqrt(np.mean(x ** 2)) + 1e-9)])
-    fr = np.asarray(x[: m * n], dtype=np.float64).reshape(m, n)
-    return 20 * np.log10(np.sqrt(np.mean(fr ** 2, axis=1)) + 1e-9)
+    out = np.empty(m)
+    for lo in range(0, m, 2_000):                     # blocks: no full-length float64 copy on long files
+        hi = min(m, lo + 2_000)
+        fr = np.asarray(x[lo * n: hi * n], dtype=np.float64).reshape(hi - lo, n)
+        out[lo:hi] = 20 * np.log10(np.sqrt(np.mean(fr ** 2, axis=1)) + 1e-9)
+    return out
 
 
 def estimate_noise_floor_db(x: np.ndarray, sr: int) -> float:
@@ -65,7 +85,8 @@ def waveform_envelope(x: np.ndarray, n: int = 1600):
     m = len(x) // n
     if m < 1:
         return np.arange(len(x)), np.abs(x)
-    env = np.abs(x[: m * n]).reshape(n, m).max(axis=1)
+    v = np.asarray(x[: m * n]).reshape(n, m)
+    env = np.maximum(v.max(axis=1), -v.min(axis=1))                 # |x| peak without a full-length copy
     return (np.arange(n) + 0.5) * m, env
 
 

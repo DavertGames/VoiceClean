@@ -19,7 +19,7 @@ time; the release notes explain how to open them. To run from source instead, se
 
 | Area | What it does |
 |---|---|
-| Denoiser | MCRA-type causal noise tracker + decision-directed SNR + **OM-LSA** / LSA / Wiener gain; one engine for offline and `StreamingDenoiser` (identical output, 32-46 ms latency) |
+| Denoiser | MCRA-type causal noise tracker + decision-directed SNR + **OM-LSA** / LSA / Wiener gain; one engine for offline and `StreamingDenoiser` (identical to the offline *causal* mode, 32-46 ms latency; see the phase note below) |
 | Multichannel | one gain linked across channels: stereo image kept, out-of-phase pairs not cancelled |
 | Metrics | noise removal and speech damage reported **separately**; exact shadow-filter metrics with a reference; musical-noise indicator; speech-leakage check |
 | Voice chain | mains-hum removal (auto 50/60 Hz), declick, de-esser, BS.1770 loudness (LUFS), loudness matching, look-ahead limiter, TPDF dither |
@@ -66,6 +66,29 @@ voice = vc.analyze_voice(x_mono, sr, classify=False)  # voice.f0, voice.vtl_cm, 
 **Input formats.** WAV, FLAC, OGG and AIFF are read with soundfile. **M4A / AAC / MP4 / WMA / Opus** (and anything
 FFmpeg understands) are read through PyAV (`pip install av`, included in the `gui` and `codecs` extras) or, failing that,
 an `ffmpeg` executable on PATH (or in `$VOICECLEAN_FFMPEG`). Output is WAV or FLAC only; there is no M4A/AAC/MP3 writer.
+
+## Long recordings (30+ minutes)
+
+Files longer than 2 minutes are processed automatically in 30 s blocks with bounded memory (`denoise(..., chunked=None)`;
+force with `chunked=True/False`). Measured on this synthetic material (`longbench`-style runs, 1 CPU core):
+
+| | old whole-file path | block path |
+|---|---|---|
+| 5 min mono, 44.1 kHz: peak memory | 2.7 GB | 0.46 GB |
+| 3 min mono: extra peak over the input | 1.6 GB | 0.19 GB |
+| 30 min mono: time / peak memory | ~16 GB (extrapolated, grows linearly) | 68 s / 1.1 GB |
+| 30 min **stereo**: extra peak over the 0.64 GB input | (not run) | 1.6 GB, ~90 s |
+
+Quality is the same as the whole-file path (identical ΔSI-SDR, +7.06 dB on the test signal; each block is high-passed in zero
+phase with 1.5 s of context). In block mode `info['gain']`, `['mask']`, `['spp']` and `['noise_raw']` are `None` (use
+`info['noise'] / info['noise_gain']` for the removed signal at its true level). The GUI also draws a decimated spectrogram (it
+used to analyse every frame of the file twice) and the voice analysis looks at 120 s of evenly spaced excerpts
+(`analyze_voice(max_seconds=...)`; a 30 min file takes about 6 s instead of minutes).
+
+**Phase note (streaming).** `StreamingDenoiser` uses a causal 70 Hz high-pass, which rotates the phase of everything below
+~200 Hz. Levels and noise attenuation are unchanged, but a waveform-matching metric like SI-SDR drops by about 10 dB on the
+benchmark signal (voice fundamental at 130 Hz) compared with the zero-phase offline path. This was found late and is not yet
+fixed for real-time use; pass `hpf=False` and high-pass yourself if it matters.
 
 ## How the denoiser works
 
@@ -151,7 +174,7 @@ to switch it off.
 
 ## Status and limits
 
-**Verified (automated):** 99 tests pass with `RuntimeWarning` treated as an error, plus the built-in selftest.
+**Verified (automated):** 109 tests pass with `RuntimeWarning` treated as an error, plus the built-in selftest.
 They cover: streaming ≡ offline (7e-9), stereo ratio preserved, BS.1770 normative coefficients and the −3.01 LUFS
 reference sine at 48/44.1/16 kHz, limiter ceiling, tracker behaviour, metrics a noise gate cannot game, hum/declick/de-ess,
 16/24/32-bit I/O, M4A decoding via ffmpeg (a real AAC file) and a stand-in for PyAV, CLI, ring buffer and the live worker thread.
@@ -165,7 +188,7 @@ reference sine at 48/44.1/16 kHz, limiter ceiling, tracker behaviour, metrics a 
 - PyAV itself (the M4A path through PyAV is tested only against a stand-in module; the ffmpeg path is tested with a real AAC file).
 - WinRAR/7-Zip opening of the delivered `.rar` (built with a hand-written writer; checked with libarchive and CRC32).
 
-**Known limits / not implemented:** no dereverberation; no learned (neural) denoiser; the live analyser still re-analyses
+**Known limits / not implemented:** the real-time path's causal high-pass changes LF phase (see above); no dereverberation; no learned (neural) denoiser; the live analyser still re-analyses
 its 0.8 s window each step (now off the GUI thread, ~23 ms per step on the sandbox); H1-H2 is not corrected for formant
 influence; `BS.1770` meter is a measurement aid, not a certified meter; the technical-brief PDF was not regenerated.
 
@@ -178,7 +201,7 @@ single-channel WPE dereverberation; H1\*-H2\*; incremental live analysis.
 ```
 src/voiceclean/  denoise.py (engine, offline + streaming)  noise.py (tracker)  denoise_legacy.py (frozen v2.1, benchmarks only)
                  metrics.py  loudness.py  dsp_tools.py  voice.py  live.py  audio.py  cli.py  gui.py  selftest.py  synth.py
-tests/           99 tests            benchmarks/  evaluate.py  noise_step.py  voice_under_noise.py  results/
+tests/           109 tests            benchmarks/  evaluate.py  noise_step.py  voice_under_noise.py  results/
 scripts/legacy_v2.1/   archived v2.1 figure/PDF generators (not maintained)
 packaging/launcher.py  PyInstaller entry point
 ```

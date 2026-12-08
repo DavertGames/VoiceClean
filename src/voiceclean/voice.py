@@ -429,16 +429,25 @@ def _median_formants(F: np.ndarray, min_frames: int):
 
 
 def analyze_voice(y: np.ndarray, sr: int, min_voiced: int = 12, classify: bool = True,
-                  stable_only: bool = False) -> Optional[VoiceResult]:
+                  stable_only: bool = False, max_seconds: float = 120.0) -> Optional[VoiceResult]:
     """Offline analysis of a whole recording. Returns a :class:`VoiceResult` or ``None``.
 
     classify    : ``False`` keeps all measures but replaces the male/female label by
                   ``"NOT CLASSIFIED"`` (confidence 0).
+    max_seconds : analysis cost grows linearly with duration (pure-Python frame loop), so a recording longer
+                  than this is analysed from evenly spaced 10 s excerpts totalling ``max_seconds``. The
+                  statistics are medians, so a 2-minute sample of a 30-minute talk is representative;
+                  ``VoiceResult.frames`` counts the frames actually analysed.
     stable_only : (experimental, off by default) take the formant medians over steady vowel
                   nuclei when at least 8 exist. On the synthetic benchmark it did not help (4 %
                   more abstentions on clean input), and there is no real speech here to justify it.
                   ``VoiceResult.stable_frames`` reports how many such frames exist either way.
     """
+    y = np.asarray(y)
+    if max_seconds and len(y) > max_seconds * sr:
+        seg = int(10 * sr)
+        starts = np.linspace(0, len(y) - seg, max(int(max_seconds // 10), 1)).astype(np.int64)
+        y = np.concatenate([y[s:s + seg] for s in starts])
     x = signal.resample_poly(y, TS_ANALYSIS, sr) if sr != TS_ANALYSIS else y
     ft = extract_features(x)
     if ft.n_voiced < min_voiced:

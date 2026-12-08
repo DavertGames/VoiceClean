@@ -35,7 +35,7 @@ and in `benchmarks/results/`.
 - `LiveWorker`: live analysis runs in a background thread and the GUI only polls it; `LiveAnalyzer` uses a
   ring buffer instead of shifting the whole buffer on every audio block.
 - Benchmarks: frozen v2.1 denoiser (`denoise_legacy.py`) for A/B; shadow-metric tables; `noise_step.py`.
-- 99 tests (was 35), including: streaming == offline, stereo/out-of-phase, BS.1770 coefficients and
+- 109 tests (was 35), including: streaming == offline, stereo/out-of-phase, BS.1770 coefficients and
   reference sine, limiter ceiling, metrics that a noise gate cannot game, hum/declick/de-ess behaviour.
 
 ### Added (post-release)
@@ -44,6 +44,13 @@ and in `benchmarks/results/`.
   pre-release with SHA256 sums when a `v*` tag is pushed. Syntax-checked only; not yet run.
 
 ### Fixed (post-release)
+- **30+ minute recordings froze the app.** The engine built time-frequency matrices of the whole file (~2.7 GB for 5 min,
+  ~16 GB extrapolated for 30 min), the GUI computed full-length spectrograms twice, and the voice analysis walked every frame.
+  Now: automatic 30 s block processing above 2 min (flat memory, same quality), decimated spectrograms, block-wise level
+  statistics (the metrics were also converting the entire file to float64), and a 120 s excerpt cap for voice analysis.
+  30 min mono: 68 s, 1.1 GB peak; 30 min stereo: 1.6 GB extra.
+- Found while doing this: the causal high-pass in `StreamingDenoiser` costs ~10 dB of SI-SDR (phase, not level); documented,
+  `hpf=False` option added, block mode uses a zero-phase high-pass per block. Real-time fix still open.
 - **M4A / AAC / MP4 / WMA / Opus could not be opened** (libsndfile does not decode them). `read_audio` now falls back
   to PyAV and then to an `ffmpeg` executable, with an actionable error if neither exists; the GUI file dialog lists
   these formats; `pip install av` is part of the `gui` extra (new `codecs` extra).
